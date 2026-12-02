@@ -34,7 +34,7 @@ import {
   type Interaction,
 } from 'discord.js'
 import { randomBytes } from 'crypto'
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, statSync, renameSync, realpathSync, chmodSync } from 'fs'
+import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, statSync, renameSync, realpathSync, chmodSync, openSync, writeSync, fsyncSync, fchmodSync, closeSync } from 'fs'
 import { homedir } from 'os'
 import { join, sep } from 'path'
 import { spawn } from 'child_process'
@@ -1121,8 +1121,45 @@ async function handleInbound(msg: Message): Promise<void> {
   })
 }
 
+const GATEWAY_STATUS_DIR = process.env.YACHIYO_STATUS_DIR ?? '/run/yachiyo-status'
+const GATEWAY_STATUS_FILE = join(GATEWAY_STATUS_DIR, 'claude-gateway.json')
+
+function writeGatewayStatus(state: 'ready' | 'disconnected'): void {
+  try {
+    if (!statSync(GATEWAY_STATUS_DIR).isDirectory()) return
+  } catch {
+    return
+  }
+  const tmp = join(GATEWAY_STATUS_DIR, `.claude-gateway.${process.pid}.${randomBytes(4).toString('hex')}.tmp`)
+  const payload = JSON.stringify({
+    state,
+    pid: process.pid,
+    active_turn: false,
+    updated_at: Math.floor(Date.now() / 1000),
+  }) + '\n'
+  let fd: number | undefined
+  try {
+    fd = openSync(tmp, 'wx', 0o600)
+    fchmodSync(fd, 0o640)
+    writeSync(fd, payload, null, 'utf8')
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = undefined
+    renameSync(tmp, GATEWAY_STATUS_FILE)
+  } catch {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch {}
+    }
+    try { rmSync(tmp, { force: true }) } catch {}
+  }
+}
+
 client.once('ready', async c => {
   process.stderr.write(`discord channel: gateway connected as ${c.user.tag}\n`)
+  writeGatewayStatus('ready')
+  setInterval(() => {
+    if (client.isReady()) writeGatewayStatus('ready')
+  }, 60_000).unref()
 
   // Register slash commands. We try per-guild first (instant propagation), then
   // fall back to global (~1h propagation but no guild list needed).
@@ -1164,7 +1201,22 @@ client.once('ready', async c => {
   }
 })
 
+client.on('shardResume', () => {
+  writeGatewayStatus('ready')
+})
+
+client.on('shardDisconnect', () => {
+  writeGatewayStatus('disconnected')
+})
+
+for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+  process.on(sig, () => {
+    writeGatewayStatus('disconnected')
+  })
+}
+
 client.login(TOKEN).catch(err => {
+  writeGatewayStatus('disconnected')
   process.stderr.write(`discord channel: login failed: ${err}\n`)
   process.exit(1)
 })
