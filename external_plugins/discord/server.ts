@@ -705,7 +705,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           throw new Error(`reply failed after ${sentIds.length} of ${chunks.length} chunk(s) sent: ${msg}`)
         }
 
-        markTurnFinished(chat_id)
+        touchTurn(chat_id)
         const result =
           sentIds.length === 1
             ? `sent (id: ${sentIds[0]})`
@@ -742,7 +742,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const ch = await fetchAllowedChannel(chatId)
         const msg = await ch.messages.fetch(args.message_id as string)
         await msg.react(args.emoji as string)
-        markTurnFinished(chatId)
+        touchTurn(chatId)
         return { content: [{ type: 'text', text: 'reacted' }] }
       }
       case 'edit_message': {
@@ -750,7 +750,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const ch = await fetchAllowedChannel(chatId)
         const msg = await ch.messages.fetch(args.message_id as string)
         const edited = await msg.edit(args.text as string)
-        markTurnFinished(chatId)
+        touchTurn(chatId)
         return { content: [{ type: 'text', text: `edited (id: ${edited.id})` }] }
       }
       case 'download_attachment': {
@@ -1137,7 +1137,9 @@ async function handleInbound(msg: Message): Promise<void> {
 
 const GATEWAY_STATUS_DIR = process.env.YACHIYO_STATUS_DIR ?? '/run/yachiyo-status'
 const GATEWAY_STATUS_FILE = join(GATEWAY_STATUS_DIR, 'claude-gateway.json')
-const ACTIVE_TURN_TTL_MS = 10 * 60_000
+// Hold active_turn true for 5m after the last inbound message or MCP tool call so early
+// "on it" replies or interim edits never drop active_turn mid-task before deferred-reboot.
+const ACTIVE_TURN_TTL_MS = 5 * 60_000
 let gatewayConnected = false
 const pendingTurns = new Map<string, number>()
 
@@ -1155,9 +1157,8 @@ function markTurnStarted(chatId: string): void {
 }
 
 function touchTurn(chatId: string): void {
-  if (pendingTurns.has(chatId)) {
-    pendingTurns.set(chatId, Date.now())
-  }
+  pendingTurns.set(chatId, Date.now())
+  if (gatewayConnected) writeGatewayStatus('ready')
 }
 
 function markTurnFinished(chatId: string): void {
