@@ -714,8 +714,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
       }
       case 'fetch_messages': {
         const channelId = args.channel as string
-        touchTurn(channelId)
         const ch = await fetchAllowedChannel(channelId)
+        touchTurn(channelId)
         const limit = Math.min((args.limit as number) ?? 20, 100)
         const msgs = await ch.messages.fetch({ limit })
         const me = client.user?.id
@@ -755,8 +755,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
       }
       case 'download_attachment': {
         const chatId = args.chat_id as string
-        touchTurn(chatId)
         const ch = await fetchAllowedChannel(chatId)
+        touchTurn(chatId)
         const msg = await ch.messages.fetch(args.message_id as string)
         if (msg.attachments.size === 0) {
           return { content: [{ type: 'text', text: 'message has no attachments' }] }
@@ -1137,8 +1137,8 @@ async function handleInbound(msg: Message): Promise<void> {
 
 const GATEWAY_STATUS_DIR = process.env.YACHIYO_STATUS_DIR ?? '/run/yachiyo-status'
 const GATEWAY_STATUS_FILE = join(GATEWAY_STATUS_DIR, 'claude-gateway.json')
-// Hold active_turn true for 5m after the last inbound message or MCP tool call so early
-// "on it" replies or interim edits never drop active_turn mid-task before deferred-reboot.
+// Hold active_turn true for 5m after the last inbound message or allowlisted MCP Discord
+// tool call (tasks >5m without Discord tool calls are outside plugin visibility).
 const ACTIVE_TURN_TTL_MS = 5 * 60_000
 let gatewayConnected = false
 const pendingTurns = new Map<string, number>()
@@ -1153,17 +1153,17 @@ function isTurnActive(): boolean {
 
 function markTurnStarted(chatId: string): void {
   pendingTurns.set(chatId, Date.now())
-  if (gatewayConnected) writeGatewayStatus('ready')
+  writeGatewayStatus(gatewayConnected ? 'ready' : 'disconnected')
 }
 
 function touchTurn(chatId: string): void {
   pendingTurns.set(chatId, Date.now())
-  if (gatewayConnected) writeGatewayStatus('ready')
+  writeGatewayStatus(gatewayConnected ? 'ready' : 'disconnected')
 }
 
 function markTurnFinished(chatId: string): void {
-  if (pendingTurns.delete(chatId) && gatewayConnected) {
-    writeGatewayStatus('ready')
+  if (pendingTurns.delete(chatId)) {
+    writeGatewayStatus(gatewayConnected ? 'ready' : 'disconnected')
   }
 }
 
@@ -1177,7 +1177,7 @@ function writeGatewayStatus(state: 'ready' | 'disconnected'): void {
   const payload = JSON.stringify({
     state,
     pid: process.pid,
-    active_turn: state === 'ready' ? isTurnActive() : false,
+    active_turn: shuttingDown ? false : isTurnActive(),
     updated_at: Math.floor(Date.now() / 1000),
   }) + '\n'
   let fd: number | undefined
@@ -1202,7 +1202,12 @@ client.once('ready', async c => {
   gatewayConnected = true
   writeGatewayStatus('ready')
   setInterval(() => {
-    if (gatewayConnected && client.isReady()) writeGatewayStatus('ready')
+    if (gatewayConnected && client.isReady()) {
+      writeGatewayStatus('ready')
+    } else if (!shuttingDown && isTurnActive()) {
+      // Keep active_turn fresh during transient Discord reconnects so deferred-reboot waits
+      writeGatewayStatus('disconnected')
+    }
   }, 60_000).unref()
 
   // Register slash commands. We try per-guild first (instant propagation), then
