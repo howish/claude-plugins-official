@@ -705,6 +705,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           throw new Error(`reply failed after ${sentIds.length} of ${chunks.length} chunk(s) sent: ${msg}`)
         }
 
+        markTurnFinished(chat_id)
         const result =
           sentIds.length === 1
             ? `sent (id: ${sentIds[0]})`
@@ -712,7 +713,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         return { content: [{ type: 'text', text: result }] }
       }
       case 'fetch_messages': {
-        const ch = await fetchAllowedChannel(args.channel as string)
+        const channelId = args.channel as string
+        touchTurn(channelId)
+        const ch = await fetchAllowedChannel(channelId)
         const limit = Math.min((args.limit as number) ?? 20, 100)
         const msgs = await ch.messages.fetch({ limit })
         const me = client.user?.id
@@ -735,19 +738,25 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         return { content: [{ type: 'text', text: out }] }
       }
       case 'react': {
-        const ch = await fetchAllowedChannel(args.chat_id as string)
+        const chatId = args.chat_id as string
+        const ch = await fetchAllowedChannel(chatId)
         const msg = await ch.messages.fetch(args.message_id as string)
         await msg.react(args.emoji as string)
+        markTurnFinished(chatId)
         return { content: [{ type: 'text', text: 'reacted' }] }
       }
       case 'edit_message': {
-        const ch = await fetchAllowedChannel(args.chat_id as string)
+        const chatId = args.chat_id as string
+        const ch = await fetchAllowedChannel(chatId)
         const msg = await ch.messages.fetch(args.message_id as string)
         const edited = await msg.edit(args.text as string)
+        markTurnFinished(chatId)
         return { content: [{ type: 'text', text: `edited (id: ${edited.id})` }] }
       }
       case 'download_attachment': {
-        const ch = await fetchAllowedChannel(args.chat_id as string)
+        const chatId = args.chat_id as string
+        touchTurn(chatId)
+        const ch = await fetchAllowedChannel(chatId)
         const msg = await ch.messages.fetch(args.message_id as string)
         if (msg.attachments.size === 0) {
           return { content: [{ type: 'text', text: 'message has no attachments' }] }
@@ -875,6 +884,9 @@ let shuttingDown = false
 function shutdown(): void {
   if (shuttingDown) return
   shuttingDown = true
+  gatewayConnected = false
+  pendingTurns.clear()
+  writeGatewayStatus('disconnected')
   process.stderr.write('discord channel: shutting down\n')
   setTimeout(() => process.exit(0), 2000)
   void Promise.resolve(client.destroy()).finally(() => process.exit(0))
@@ -1100,6 +1112,7 @@ async function handleInbound(msg: Message): Promise<void> {
   // call fetch_messages or react with reply_to when the id alone is enough.
   const reply_to_id: string | undefined = msg.reference?.messageId ?? undefined
 
+  markTurnStarted(chat_id)
   mcp.notification({
     method: 'notifications/claude/channel',
     params: {
@@ -1117,12 +1130,41 @@ async function handleInbound(msg: Message): Promise<void> {
       },
     },
   }).catch(err => {
+    markTurnFinished(chat_id)
     process.stderr.write(`discord channel: failed to deliver inbound to Claude: ${err}\n`)
   })
 }
 
 const GATEWAY_STATUS_DIR = process.env.YACHIYO_STATUS_DIR ?? '/run/yachiyo-status'
 const GATEWAY_STATUS_FILE = join(GATEWAY_STATUS_DIR, 'claude-gateway.json')
+const ACTIVE_TURN_TTL_MS = 10 * 60_000
+let gatewayConnected = false
+const pendingTurns = new Map<string, number>()
+
+function isTurnActive(): boolean {
+  const now = Date.now()
+  for (const [cid, ts] of pendingTurns.entries()) {
+    if (now - ts > ACTIVE_TURN_TTL_MS) pendingTurns.delete(cid)
+  }
+  return pendingTurns.size > 0
+}
+
+function markTurnStarted(chatId: string): void {
+  pendingTurns.set(chatId, Date.now())
+  if (gatewayConnected) writeGatewayStatus('ready')
+}
+
+function touchTurn(chatId: string): void {
+  if (pendingTurns.has(chatId)) {
+    pendingTurns.set(chatId, Date.now())
+  }
+}
+
+function markTurnFinished(chatId: string): void {
+  if (pendingTurns.delete(chatId) && gatewayConnected) {
+    writeGatewayStatus('ready')
+  }
+}
 
 function writeGatewayStatus(state: 'ready' | 'disconnected'): void {
   try {
@@ -1134,7 +1176,7 @@ function writeGatewayStatus(state: 'ready' | 'disconnected'): void {
   const payload = JSON.stringify({
     state,
     pid: process.pid,
-    active_turn: false,
+    active_turn: state === 'ready' ? isTurnActive() : false,
     updated_at: Math.floor(Date.now() / 1000),
   }) + '\n'
   let fd: number | undefined
@@ -1156,9 +1198,10 @@ function writeGatewayStatus(state: 'ready' | 'disconnected'): void {
 
 client.once('ready', async c => {
   process.stderr.write(`discord channel: gateway connected as ${c.user.tag}\n`)
+  gatewayConnected = true
   writeGatewayStatus('ready')
   setInterval(() => {
-    if (client.isReady()) writeGatewayStatus('ready')
+    if (gatewayConnected && client.isReady()) writeGatewayStatus('ready')
   }, 60_000).unref()
 
   // Register slash commands. We try per-guild first (instant propagation), then
@@ -1201,21 +1244,28 @@ client.once('ready', async c => {
   }
 })
 
-client.on('shardResume', () => {
+client.on('shardReady', () => {
+  gatewayConnected = true
   writeGatewayStatus('ready')
 })
 
-client.on('shardDisconnect', () => {
+client.on('shardResume', () => {
+  gatewayConnected = true
+  writeGatewayStatus('ready')
+})
+
+client.on('shardReconnecting', () => {
+  gatewayConnected = false
   writeGatewayStatus('disconnected')
 })
 
-for (const sig of ['SIGTERM', 'SIGINT'] as const) {
-  process.on(sig, () => {
-    writeGatewayStatus('disconnected')
-  })
-}
+client.on('shardDisconnect', () => {
+  gatewayConnected = false
+  writeGatewayStatus('disconnected')
+})
 
 client.login(TOKEN).catch(err => {
+  gatewayConnected = false
   writeGatewayStatus('disconnected')
   process.stderr.write(`discord channel: login failed: ${err}\n`)
   process.exit(1)
